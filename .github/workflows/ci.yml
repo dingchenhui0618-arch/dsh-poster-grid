@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: node ${{ matrix.node }} on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [22, 24]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ matrix.node }}
+
+      # 构建刻意零依赖（scripts/build.mjs 把 src/ 复制/内联到 lib/），
+      # 因此没有 npm install 一步，也没有安装脚本会在 runner 上执行。
+      - name: Build lib/ from src/
+        run: node scripts/build.mjs
+
+      # lib/ 入仓是因为用户装的是预构建版本；构建结果与入仓不一致
+      # 说明有人改了 src/ 却没重新 build。
+      - name: lib/ matches src/
+        shell: bash
+        run: |
+          if [ -n "$(git status --porcelain -- lib)" ]; then
+            git status --porcelain -- lib
+            echo "::error::lib/ is out of date - run node scripts/build.mjs and commit the result"
+            exit 1
+          fi
+
+      - name: Unit tests
+        run: npm test

@@ -1,0 +1,19 @@
+node_modules/
+*.log
+
+# local credentials never enter the repository
+.env
+.env.*
+.npmrc
+*.pem
+*.key
+*.p12
+*.pfx
+
+# verification leftovers
+*.tmp
+*.pyc
+__pycache__/
+docs/.shots/
+docs/_*.png
+scripts/.shots/

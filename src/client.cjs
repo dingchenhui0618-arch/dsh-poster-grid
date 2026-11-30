@@ -1,0 +1,879 @@
+// Client half of dsh-poster-grid: the 拼版 Tab in the conversation view.
+//
+// Must stay CommonJS — the build wraps this in window.__ModuleLoader__.load()
+// and React is supplied by the harness (esbuild marks it external).
+//
+// The host computes every rectangle; this file paints them and builds the ZIP.
+// Image pixels never leave the browser: the plan request carries width/height
+// only, and the export path never calls the host again.
+
+const React = require('react')
+const h = React.createElement
+const { useState, useEffect, useRef } = React
+const CSS = require('./client-css.cjs')
+const { zipStore } = require('./zip.cjs')
+
+const API = '/dsh-poster-grid'
+const MIN_IMAGES = 3
+const MAX_IMAGES = 9
+const MAX_FILE_BYTES = 30 * 1024 * 1024
+const EXPORT_WIDTHS = [1080, 1440, 2048]
+const FONT = '"Geist", "Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif'
+
+const LAYOUTS = [
+  { id: 'grid', label: '九宫格', hint: '3 列 · 末行居中', icon: 'grid' },
+  { id: 'strip', label: '长图', hint: '单列 · 从上到下', icon: 'strip' },
+]
+
+const RATIOS = [
+  { id: '1:1', label: '1:1' },
+  { id: '4:5', label: '4:5' },
+  { id: '3:4', label: '3:4' },
+  { id: '16:9', label: '16:9' },
+]
+
+const POSITIONS = [
+  { id: 'top-left', label: '左上' },
+  { id: 'top-right', label: '右上' },
+  { id: 'bottom-left', label: '左下' },
+  { id: 'bottom-right', label: '右下' },
+]
+
+const ACCENTS = ['#D8FF4A', '#FF8A4C', '#7DD3FC', '#F5F3EE']
+const BACKGROUNDS = [
+  { color: '#0A0A0B', label: '墨黑' },
+  { color: '#F2EFE9', label: '纸白' },
+  { color: '#1B2026', label: '石板' },
+  { color: '#2A1D18', label: '陶土' },
+]
+
+let imageSeq = 0
+
+const ICONS = {
+  grid: [
+    'M4 4h6v6H4z',
+    'M14 4h6v6h-6z',
+    'M4 14h6v6H4z',
+    'M14 14h6v6h-6z',
+  ],
+  strip: ['M4 5h16v4H4z', 'M4 11h16v4H4z', 'M4 17h16v3H4z'],
+  upload: ['M12 16V4', 'M7 9l5-5 5 5', 'M5 20h14'],
+  x: ['M6 6l12 12', 'M18 6L6 18'],
+  left: ['M15 18l-6-6 6-6'],
+  right: ['M9 6l6 6-6 6'],
+  download: ['M12 3v12', 'M7 10l5 5 5-5', 'M5 21h14'],
+  zip: ['M6 3h12v18H6z', 'M10 3v4', 'M14 7v4', 'M10 11v4', 'M14 15v4'],
+  check: ['M5 12l4 4L19 6'],
+  shield: ['M12 3l7 3v6c0 4-3 7-7 9-4-2-7-5-7-9V6z'],
+  image: ['M4 5h16v14H4z', 'M8 11l3 3 3-4 4 5H6z', 'M9 8h.01'],
+  layers: ['M12 3l9 5-9 5-9-5z', 'M3 13l9 5 9-5', 'M3 17l9 5 9-5'],
+  spark: ['M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z'],
+}
+
+function Icon(props) {
+  const paths = ICONS[props.name] || []
+  return h('svg', {
+    viewBox: '0 0 24 24',
+    width: props.size || 16,
+    height: props.size || 16,
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.7,
+    strokeLinecap: 'round',
+    strokeLinejoin: 'round',
+    'aria-hidden': 'true',
+  }, paths.map(function (path, index) {
+    return h('path', { key: index, d: path })
+  }))
+}
+
+function defaultOptions() {
+  return {
+    layout: 'grid',
+    ratio: '4:5',
+    margin: 48,
+    gap: 16,
+    fit: 'cover',
+    background: '#0A0A0B',
+    widths: EXPORT_WIDTHS.slice(),
+    numbering: {
+      enabled: true,
+      style: 'badge',
+      position: 'top-left',
+      start: 1,
+      pad: 2,
+      accent: '#D8FF4A',
+      ink: '#0A0A0B',
+    },
+  }
+}
+
+function formatBytes(size) {
+  if (size < 1024) return size + ' B'
+  if (size < 1024 * 1024) return (size / 1024).toFixed(1) + ' KB'
+  return (size / 1024 / 1024).toFixed(1) + ' MB'
+}
+
+function readImageFile(file) {
+  return new Promise(function (resolve, reject) {
+    const looksLikeImage = (file.type && file.type.indexOf('image/') === 0)
+      || /\.(png|jpe?g|webp)$/i.test(file.name || '')
+    if (!looksLikeImage) {
+      reject(new Error('只支持 PNG / JPG / WebP：' + (file.name || '未知文件')))
+      return
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      reject(new Error('单张图片不能超过 ' + formatBytes(MAX_FILE_BYTES) + '：' + (file.name || '未知文件')))
+      return
+    }
+    const url = URL.createObjectURL(file)
+    const element = new Image()
+    element.decoding = 'async'
+    element.onload = function () {
+      if (!element.naturalWidth || !element.naturalHeight) {
+        URL.revokeObjectURL(url)
+        reject(new Error('无法读取图片尺寸：' + (file.name || '未知文件')))
+        return
+      }
+      imageSeq += 1
+      resolve({
+        id: 'img-' + Date.now() + '-' + imageSeq,
+        name: file.name || '未命名',
+        width: element.naturalWidth,
+        height: element.naturalHeight,
+        url: url,
+        el: element,
+      })
+    }
+    element.onerror = function () {
+      URL.revokeObjectURL(url)
+      reject(new Error('无法解码图片：' + (file.name || '未知文件')))
+    }
+    element.src = url
+  })
+}
+
+function drawPlan(canvas, plan, images, output) {
+  if (!plan || !output) return
+  const width = output.width
+  const height = output.height
+  canvas.width = width
+  canvas.height = height
+  const context = canvas.getContext('2d')
+  if (!context) return
+  context.clearRect(0, 0, width, height)
+  context.fillStyle = plan.options.background
+  context.fillRect(0, 0, width, height)
+
+  const byId = new Map()
+  for (const image of images) byId.set(image.id, image)
+
+  for (const cell of plan.cells) {
+    const image = byId.get(cell.imageId)
+    if (!image) continue
+    const sx = cell.source.x * image.width
+    const sy = cell.source.y * image.height
+    const sw = cell.source.w * image.width
+    const sh = cell.source.h * image.height
+    const dx = cell.dest.x * width
+    const dy = cell.dest.y * height
+    const dw = cell.dest.w * width
+    const dh = cell.dest.h * height
+    context.drawImage(image.el, sx, sy, sw, sh, dx, dy, dw, dh)
+  }
+
+  if (!plan.options.numbering.enabled) return
+  for (const entry of plan.numbers) {
+    const x = entry.x * width
+    const y = entry.y * height
+    const fontSize = Math.max(1, entry.fontSize * width)
+    if (entry.kind === 'badge') {
+      const radius = entry.radius * width
+      context.beginPath()
+      context.arc(x, y, radius, 0, Math.PI * 2)
+      context.fillStyle = entry.fill
+      context.fill()
+      context.fillStyle = entry.color
+      context.font = '500 ' + fontSize + 'px ' + FONT
+      context.textAlign = 'center'
+      context.textBaseline = 'middle'
+      context.fillText(entry.text, x, y + fontSize * 0.04)
+    } else {
+      context.save()
+      context.globalAlpha = entry.alpha
+      context.fillStyle = entry.color
+      context.font = '500 ' + fontSize + 'px ' + FONT
+      context.textAlign = entry.align
+      context.textBaseline = 'alphabetic'
+      context.fillText(entry.text, x, y)
+      context.restore()
+    }
+  }
+}
+
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(function () { URL.revokeObjectURL(url) }, 1500)
+}
+
+function Section(props) {
+  return h('section', { className: 'pg-section' },
+    h('div', { className: 'pg-section-head' },
+      h('h3', null, props.title),
+      props.hint ? h('span', null, props.hint) : null,
+    ),
+    h('div', { className: 'pg-section-body' }, props.children),
+  )
+}
+
+function Segmented(props) {
+  return h('div', { className: 'pg-seg', role: 'group', 'aria-label': props.label },
+    props.options.map(function (option) {
+      const active = props.value === option.id
+      return h('button', {
+        key: option.id,
+        type: 'button',
+        className: 'pg-seg-btn' + (active ? ' is-active' : ''),
+        'aria-pressed': active,
+        onClick: function () { props.onChange(option.id) },
+      },
+      option.icon ? h(Icon, { name: option.icon, size: 16 }) : null,
+      h('span', null,
+        h('b', null, option.label),
+        option.hint ? h('small', null, option.hint) : null,
+      ))
+    }),
+  )
+}
+
+function Chip(props) {
+  return h('button', {
+    type: 'button',
+    className: 'pg-chip' + (props.active ? ' is-active' : ''),
+    'aria-pressed': props.active,
+    title: props.title,
+    onClick: props.onClick,
+  }, props.children)
+}
+
+function Range(props) {
+  return h('label', { className: 'pg-range' },
+    h('span', { className: 'pg-range-head' },
+      h('span', null, props.label),
+      h('b', null, props.value + props.unit),
+    ),
+    h('input', {
+      type: 'range',
+      min: props.min,
+      max: props.max,
+      step: props.step || 1,
+      value: props.value,
+      onChange: function (event) { props.onChange(Number(event.target.value)) },
+    }),
+  )
+}
+
+function Toggle(props) {
+  return h('button', {
+    type: 'button',
+    className: 'pg-toggle' + (props.checked ? ' is-on' : ''),
+    role: 'switch',
+    'aria-checked': props.checked,
+    onClick: function () { props.onChange(!props.checked) },
+  },
+  h('span', { className: 'pg-toggle-track' }, h('span', { className: 'pg-toggle-thumb' })),
+  h('span', null, props.label),
+  )
+}
+
+function Swatch(props) {
+  return h('button', {
+    type: 'button',
+    className: 'pg-swatch' + (props.active ? ' is-active' : '') + (props.round ? ' is-round' : ''),
+    style: { backgroundColor: props.color },
+    title: props.label,
+    'aria-label': props.label,
+    'aria-pressed': props.active,
+    onClick: props.onClick,
+  })
+}
+
+function Thumb(props) {
+  return h('div', { className: 'pg-thumb' },
+    h('div', { className: 'pg-thumb-frame' },
+      h('img', { src: props.image.url, alt: '' }),
+      h('span', { className: 'pg-thumb-index' }, String(props.index + 1).padStart(2, '0')),
+    ),
+    h('div', { className: 'pg-thumb-meta' },
+      h('span', { className: 'pg-thumb-name', title: props.image.name }, props.image.name),
+      h('span', { className: 'pg-thumb-dims' }, props.image.width + '×' + props.image.height),
+    ),
+    h('div', { className: 'pg-thumb-actions' },
+      h('button', {
+        type: 'button',
+        className: 'pg-icon-btn',
+        disabled: props.index === 0,
+        title: '左移',
+        'aria-label': '第 ' + (props.index + 1) + ' 张左移',
+        onClick: function () { props.onMove(props.index, -1) },
+      }, h(Icon, { name: 'left', size: 14 })),
+      h('button', {
+        type: 'button',
+        className: 'pg-icon-btn',
+        disabled: props.index === props.count - 1,
+        title: '右移',
+        'aria-label': '第 ' + (props.index + 1) + ' 张右移',
+        onClick: function () { props.onMove(props.index, 1) },
+      }, h(Icon, { name: 'right', size: 14 })),
+      h('button', {
+        type: 'button',
+        className: 'pg-icon-btn pg-icon-danger',
+        title: '移除',
+        'aria-label': '移除第 ' + (props.index + 1) + ' 张',
+        onClick: function () { props.onRemove(props.image.id) },
+      }, h(Icon, { name: 'x', size: 14 })),
+    ),
+  )
+}
+
+function PosterGridView() {
+  const [images, setImages] = useState([])
+  const [options, setOptions] = useState(defaultOptions)
+  const [plan, setPlan] = useState(null)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const [drag, setDrag] = useState(false)
+  const [exporting, setExporting] = useState('')
+  const fileRef = useRef(null)
+  const canvasRef = useRef(null)
+  const planSeq = useRef(0)
+  const imagesRef = useRef(images)
+  imagesRef.current = images
+
+  useEffect(function () {
+    return function () {
+      imagesRef.current.forEach(function (image) {
+        URL.revokeObjectURL(image.url)
+      })
+    }
+  }, [])
+
+  useEffect(function () {
+    if (!notice) return undefined
+    const timer = setTimeout(function () { setNotice('') }, 5000)
+    return function () { clearTimeout(timer) }
+  }, [notice])
+
+  useEffect(function () {
+    if (images.length < MIN_IMAGES) {
+      planSeq.current += 1
+      setPlan(null)
+      return undefined
+    }
+    planSeq.current += 1
+    const seq = planSeq.current
+    const timer = setTimeout(function () {
+      fetch(API + '/plan', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          count: images.length,
+          images: images.map(function (image) {
+            return { id: image.id, width: image.width, height: image.height }
+          }),
+          options: options,
+        }),
+      })
+        .then(function (response) {
+          return response.json().then(function (body) { return { response: response, body: body } })
+        })
+        .then(function (result) {
+          if (seq !== planSeq.current) return
+          if (!result.response.ok || !result.body.ok) {
+            throw new Error((result.body && result.body.error) || '无法生成拼版方案')
+          }
+          setPlan(result.body.plan)
+          setError('')
+        })
+        .catch(function (reason) {
+          if (seq !== planSeq.current) return
+          setPlan(null)
+          setError(String((reason && reason.message) || reason))
+        })
+    }, 120)
+    return function () { clearTimeout(timer) }
+  }, [images, options])
+
+  useEffect(function () {
+    if (!plan || !canvasRef.current) return
+    drawPlan(canvasRef.current, plan, imagesRef.current, plan.outputs[0])
+  }, [plan, images])
+
+  function updateOptions(patch) {
+    setOptions(function (previous) { return Object.assign({}, previous, patch) })
+  }
+
+  function updateNumbering(patch) {
+    setOptions(function (previous) {
+      return Object.assign({}, previous, { numbering: Object.assign({}, previous.numbering, patch) })
+    })
+  }
+
+  function addFiles(fileList) {
+    const incoming = Array.from(fileList || [])
+    if (incoming.length === 0) return
+    const room = MAX_IMAGES - imagesRef.current.length
+    if (room <= 0) {
+      setNotice('上限 ' + MAX_IMAGES + ' 张。先移除一张再添加。')
+      return
+    }
+    setError('')
+    const accepted = incoming.slice(0, room)
+    Promise.all(accepted.map(function (file) {
+      return readImageFile(file).then(function (image) {
+        return { ok: true, image: image }
+      }).catch(function (reason) {
+        return { ok: false, error: String((reason && reason.message) || reason) }
+      })
+    })).then(function (results) {
+      const loaded = results.filter(function (entry) { return entry.ok }).map(function (entry) { return entry.image })
+      const failed = results.filter(function (entry) { return !entry.ok })
+      if (loaded.length > 0) {
+        setImages(function (previous) { return previous.concat(loaded).slice(0, MAX_IMAGES) })
+      }
+      if (failed.length > 0) setError(failed[0].error)
+      if (incoming.length > room) {
+        setNotice('只加入前 ' + room + ' 张；上限 ' + MAX_IMAGES + ' 张。')
+      }
+    })
+  }
+
+  function removeImage(id) {
+    const target = imagesRef.current.filter(function (image) { return image.id === id })[0]
+    if (target) URL.revokeObjectURL(target.url)
+    setImages(function (previous) { return previous.filter(function (image) { return image.id !== id }) })
+  }
+
+  function clearAll() {
+    imagesRef.current.forEach(function (image) { URL.revokeObjectURL(image.url) })
+    setImages([])
+    setPlan(null)
+    setNotice('')
+  }
+
+  function moveImage(index, delta) {
+    setImages(function (previous) {
+      const target = index + delta
+      if (target < 0 || target >= previous.length) return previous
+      const next = previous.slice()
+      const swap = next[index]
+      next[index] = next[target]
+      next[target] = swap
+      return next
+    })
+  }
+
+  function toggleWidth(width) {
+    const has = options.widths.indexOf(width) >= 0
+    if (has && options.widths.length === 1) {
+      setNotice('至少保留一档导出尺寸。')
+      return
+    }
+    const widths = has
+      ? options.widths.filter(function (entry) { return entry !== width })
+      : options.widths.concat(width).sort(function (a, b) { return a - b })
+    updateOptions({ widths: widths })
+  }
+
+  function renderOutput(output) {
+    return new Promise(function (resolve, reject) {
+      const canvas = document.createElement('canvas')
+      drawPlan(canvas, plan, imagesRef.current, output)
+      canvas.toBlob(function (blob) {
+        if (blob) resolve(blob)
+        else reject(new Error('PNG 编码失败'))
+      }, 'image/png')
+    })
+  }
+
+  async function exportOne(output) {
+    if (!plan || !output || exporting) return
+    setExporting(output.width + 'px')
+    try {
+      const blob = await renderOutput(output)
+      downloadBlob(blob, output.filename)
+      setNotice('已导出 ' + output.filename)
+    } catch (reason) {
+      setError(String((reason && reason.message) || reason))
+    } finally {
+      setExporting('')
+    }
+  }
+
+  async function exportZip() {
+    if (!plan || exporting) return
+    setExporting('准备 ZIP')
+    try {
+      const files = []
+      for (const output of plan.outputs) {
+        setExporting('渲染 ' + output.width + 'px')
+        const blob = await renderOutput(output)
+        files.push({ name: output.filename, data: new Uint8Array(await blob.arrayBuffer()) })
+      }
+      setExporting('打包')
+      const archive = zipStore(files)
+      const name = 'poster-grid-' + plan.layout.mode + '-' + String(plan.layout.count).padStart(2, '0') + '.zip'
+      downloadBlob(new Blob([archive], { type: 'application/zip' }), name)
+      setNotice('已导出 ' + files.length + ' 个尺寸 · ' + formatBytes(archive.length))
+    } catch (reason) {
+      setError(String((reason && reason.message) || reason))
+    } finally {
+      setExporting('')
+    }
+  }
+
+  function onDrop(event) {
+    event.preventDefault()
+    setDrag(false)
+    addFiles(event.dataTransfer && event.dataTransfer.files)
+  }
+
+  function onDragOver(event) {
+    event.preventDefault()
+    setDrag(true)
+  }
+
+  function onDragLeave(event) {
+    event.preventDefault()
+    setDrag(false)
+  }
+
+  function chooseFiles() {
+    if (fileRef.current) fileRef.current.click()
+  }
+
+  const drop = h('div', {
+    className: 'pg-drop' + (drag ? ' pg-drop-active' : ''),
+    role: 'button',
+    tabIndex: 0,
+    'aria-label': '添加图片',
+    onClick: chooseFiles,
+    onDrop: onDrop,
+    onDragOver: onDragOver,
+    onDragLeave: onDragLeave,
+    onKeyDown: function (event) {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault()
+        chooseFiles()
+      }
+    },
+  },
+  h('div', { className: 'pg-drop-icon' }, h(Icon, { name: 'upload', size: 24 })),
+  h('div', { className: 'pg-drop-copy' },
+    h('b', null, images.length ? '继续添加成品图' : '拖入 3–9 张成品图'),
+    h('span', null, images.length
+      ? '当前 ' + images.length + ' 张，还可以加 ' + (MAX_IMAGES - images.length) + ' 张'
+      : 'PNG / JPG / WebP · 只在浏览器内合成，不上传'),
+  ),
+  h('span', { className: 'pg-drop-cta' }, images.length ? '选择文件' : '选择图片'),
+  h('input', {
+    ref: fileRef,
+    type: 'file',
+    accept: 'image/png,image/jpeg,image/webp',
+    multiple: true,
+    className: 'pg-file',
+    onChange: function (event) {
+      addFiles(event.target.files)
+      event.target.value = ''
+    },
+  }),
+  )
+
+  const thumbs = images.length > 0
+    ? h('div', { className: 'pg-thumbs-wrap' },
+      h('div', { className: 'pg-thumbs-head' },
+        h('div', null,
+          h('h3', null, '顺序 / 序号'),
+          h('span', null, '左右移动决定 01–' + String(images.length).padStart(2, '0')),
+        ),
+        h('button', { type: 'button', className: 'pg-text-btn', onClick: clearAll }, '清空'),
+      ),
+      h('div', { className: 'pg-thumbs' }, images.map(function (image, index) {
+        return h(Thumb, {
+          key: image.id,
+          image: image,
+          index: index,
+          count: images.length,
+          onMove: moveImage,
+          onRemove: removeImage,
+        })
+      })),
+    )
+    : null
+
+  const controls = h('div', { className: 'pg-controls' },
+    h(Section, { title: '版式', hint: '格线固定，末行居中' },
+      h(Segmented, {
+        label: '版式',
+        value: options.layout,
+        options: LAYOUTS,
+        onChange: function (value) { updateOptions({ layout: value }) },
+      }),
+    ),
+    h(Section, { title: '格比', hint: '所有格子共用同一比例' },
+      h('div', { className: 'pg-chips' }, RATIOS.map(function (ratio) {
+        return h(Chip, {
+          key: ratio.id,
+          active: options.ratio === ratio.id,
+          onClick: function () { updateOptions({ ratio: ratio.id }) },
+        }, ratio.label)
+      })),
+    ),
+    h(Section, { title: '裁切', hint: 'cover 裁边，contain 留白' },
+      h('div', { className: 'pg-chips' },
+        h(Chip, {
+          active: options.fit === 'cover',
+          title: '裁掉多余边缘，格子填满',
+          onClick: function () { updateOptions({ fit: 'cover' }) },
+        }, '填满格子'),
+        h(Chip, {
+          active: options.fit === 'contain',
+          title: '保留整张图，用底色补空',
+          onClick: function () { updateOptions({ fit: 'contain' }) },
+        }, '完整留白'),
+      ),
+    ),
+    h(Section, { title: '边距 / 间距', hint: '按 1080 px 基准' },
+      h(Range, {
+        label: '外边距',
+        value: options.margin,
+        min: 0,
+        max: 120,
+        unit: ' px',
+        onChange: function (value) { updateOptions({ margin: value }) },
+      }),
+      h(Range, {
+        label: '格间距',
+        value: options.gap,
+        min: 0,
+        max: 64,
+        unit: ' px',
+        onChange: function (value) { updateOptions({ gap: value }) },
+      }),
+    ),
+    h(Section, { title: '序号', hint: '自动编号，按顺序对齐' },
+      h(Toggle, {
+        checked: options.numbering.enabled,
+        label: options.numbering.enabled ? '显示序号' : '序号已关闭',
+        onChange: function (value) { updateNumbering({ enabled: value }) },
+      }),
+      options.numbering.enabled ? h('div', { className: 'pg-section-body' },
+        h('div', { className: 'pg-chips' },
+          h(Chip, {
+            active: options.numbering.style === 'badge',
+            onClick: function () { updateNumbering({ style: 'badge' }) },
+          }, '圆形徽标'),
+          h(Chip, {
+            active: options.numbering.style === 'index',
+            onClick: function () { updateNumbering({ style: 'index' }) },
+          }, '角落数字'),
+        ),
+        h('div', { className: 'pg-positions' }, POSITIONS.map(function (position) {
+          return h(Chip, {
+            key: position.id,
+            active: options.numbering.position === position.id,
+            onClick: function () { updateNumbering({ position: position.id }) },
+          }, position.label)
+        })),
+        h('div', { className: 'pg-inline-fields' },
+          h('label', { className: 'pg-field' },
+            h('span', null, '起始'),
+            h('input', {
+              type: 'number',
+              min: 1,
+              max: 99,
+              value: options.numbering.start,
+              onChange: function (event) {
+                const value = Number(event.target.value)
+                if (Number.isInteger(value) && value >= 1 && value <= 99) updateNumbering({ start: value })
+              },
+            }),
+          ),
+          h('label', { className: 'pg-field' },
+            h('span', null, '位数'),
+            h('select', {
+              value: String(options.numbering.pad),
+              onChange: function (event) { updateNumbering({ pad: Number(event.target.value) }) },
+            },
+            h('option', { value: '1' }, '1 位'),
+            h('option', { value: '2' }, '2 位'),
+            h('option', { value: '3' }, '3 位'),
+            ),
+          ),
+        ),
+        h('div', { className: 'pg-swatches' }, ACCENTS.map(function (color) {
+          return h(Swatch, {
+            key: color,
+            color: color,
+            label: '序号色 ' + color,
+            round: true,
+            active: options.numbering.accent.toUpperCase() === color,
+            onClick: function () { updateNumbering({ accent: color }) },
+          })
+        })),
+      ) : null,
+    ),
+    h(Section, { title: '底色', hint: '留白与画布颜色' },
+      h('div', { className: 'pg-swatches' }, BACKGROUNDS.map(function (entry) {
+        return h(Swatch, {
+          key: entry.color,
+          color: entry.color,
+          label: entry.label,
+          active: options.background.toUpperCase() === entry.color,
+          onClick: function () { updateOptions({ background: entry.color }) },
+        })
+      }),
+      h('label', { className: 'pg-color-field' },
+        h('span', null, '自定义'),
+        h('input', {
+          type: 'color',
+          value: options.background,
+          onChange: function (event) { updateOptions({ background: event.target.value }) },
+        }),
+      )),
+    ),
+    h(Section, { title: '导出尺寸', hint: '一次导出所有勾选档' },
+      h('div', { className: 'pg-sizes' }, EXPORT_WIDTHS.map(function (width) {
+        const active = options.widths.indexOf(width) >= 0
+        const height = plan ? Math.round(plan.canvas.height * width / plan.canvas.width) : null
+        return h('button', {
+          key: width,
+          type: 'button',
+          className: 'pg-size' + (active ? ' is-active' : ''),
+          'aria-pressed': active,
+          onClick: function () { toggleWidth(width) },
+        },
+        h('span', { className: 'pg-size-box' }, active ? h(Icon, { name: 'check', size: 12 }) : null),
+        h('span', null,
+          h('b', null, width + ' px'),
+          h('small', null, height ? height + ' px 高' : '—'),
+        ))
+      })),
+    ),
+  )
+
+  const preview = h('aside', { className: 'pg-preview' },
+    h('div', { className: 'pg-preview-head' },
+      h('div', null,
+        h('h2', null, '预览'),
+        h('p', null, plan ? plan.summary : (images.length < MIN_IMAGES
+          ? '至少 ' + MIN_IMAGES + ' 张图才能开始'
+          : '正在计算格线…')),
+      ),
+      h('span', { className: 'pg-preview-tag' }, 'PNG'),
+    ),
+    h('div', { className: 'pg-preview-stage' },
+      plan
+        ? h('canvas', {
+          ref: canvasRef,
+          className: 'pg-canvas',
+          role: 'img',
+          'aria-label': '拼版预览',
+        })
+        : h('div', { className: 'pg-empty' },
+          h(Icon, { name: 'image', size: 28 }),
+          h('b', null, images.length < MIN_IMAGES
+            ? '还差 ' + (MIN_IMAGES - images.length) + ' 张'
+            : '正在计算格线…'),
+          h('span', null, '添加图片后，这里显示真实拼版结果'),
+        ),
+    ),
+    error ? h('div', { className: 'pg-alert' }, h(Icon, { name: 'x', size: 14 }), h('span', null, error)) : null,
+    notice ? h('div', { className: 'pg-notice' }, h(Icon, { name: 'check', size: 14 }), h('span', null, notice)) : null,
+    plan ? h('div', { className: 'pg-preview-foot' },
+      h('div', { className: 'pg-dimensions' }, plan.outputs.map(function (output) {
+        return h('span', { key: output.width }, output.width + '×' + output.height)
+      })),
+      h('div', { className: 'pg-actions' },
+        h('button', {
+          type: 'button',
+          className: 'pg-btn pg-btn-primary',
+          disabled: Boolean(exporting),
+          onClick: exportZip,
+        }, h(Icon, { name: 'zip', size: 16 }), exporting || '全部导出 ZIP'),
+        h('button', {
+          type: 'button',
+          className: 'pg-btn',
+          disabled: Boolean(exporting),
+          onClick: function () { exportOne(plan.outputs[0]) },
+        }, h(Icon, { name: 'download', size: 16 }), plan.outputs[0] ? plan.outputs[0].width + 'px PNG' : 'PNG'),
+      ),
+    ) : null,
+  )
+
+  return h('div', { className: 'pg-root' },
+    h('header', { className: 'pg-head' },
+      h('div', { className: 'pg-head-main' },
+        h('div', { className: 'pg-eyebrow' }, 'POSTER GRID'),
+        h('h1', { className: 'pg-title' }, '拼版台'),
+        h('p', { className: 'pg-sub' }, '3–9 张成品图，排成一条可发布的图片序列。统一边距与格线，自动编号，一次导出多档 PNG。'),
+      ),
+      h('div', { className: 'pg-head-meta' },
+        h('span', { className: 'pg-local' }, h(Icon, { name: 'shield', size: 14 }), '本地合成'),
+        h('span', { className: 'pg-count' }, images.length + ' / ' + MAX_IMAGES),
+      ),
+    ),
+    h('div', { className: 'pg-workspace' },
+      h('main', { className: 'pg-main' }, drop, thumbs, controls),
+      preview,
+    ),
+    h('footer', { className: 'pg-foot' },
+      h('span', null, '图片像素不离开浏览器 · host 只接收宽高与排版参数'),
+      h('span', { className: 'pg-foot-mono' }, 'dsh-poster-grid 0.1.0'),
+    ),
+  )
+}
+
+function apply(ctx) {
+  // dsh 0.1.6 can unload a plugin at runtime, so every registration here has a
+  // matching teardown. The shared generated URL list lives in the component;
+  // the stylesheet is module-scoped, so it needs an explicit disposer.
+  ctx.effect(function () {
+    const style = document.createElement('style')
+    style.dataset.plugin = 'dsh-poster-grid'
+    style.textContent = CSS
+    document.head.appendChild(style)
+    return function () { style.remove() }
+  })
+
+  // Guarded, and normalised to always hand Cordis a disposer: a changed slot
+  // contract must degrade this one panel and say so, not abort the client boot
+  // for every other plugin in the graph.
+  ctx.slots.inject('conversation.view', function () {
+    let disposeView
+    try {
+      disposeView = ctx.slots.register(
+        { name: 'conversation.view', id: 'poster-grid', order: 40, label: '拼版' },
+        PosterGridView,
+      )
+    } catch (error) {
+      disposeView = undefined
+      if (typeof console !== 'undefined' && console.warn) {
+        console.warn('[dsh-poster-grid] could not register the 拼版 view', error)
+      }
+    }
+    return typeof disposeView === 'function' ? disposeView : function () {}
+  })
+}
+
+module.exports = {
+  name: 'dsh-poster-grid',
+  inject: ['slots'],
+  apply: apply,
+}

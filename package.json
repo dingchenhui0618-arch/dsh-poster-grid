@@ -1,0 +1,69 @@
+{
+  "name": "dsh-poster-grid",
+  "version": "0.1.0",
+  "engines": {
+    "dsh": ">=0.2.1-rc.2 <0.3.0"
+  },
+  "description": "Poster grid composer for DeepSeek Harness: turn 3-9 finished images into a numbered, margin-aligned grid or long strip and export every PNG size in one go.",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "README.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "LICENSE",
+    "screenshots.json",
+    "docs/screenshot-1.png",
+    "docs/screenshot-2.png"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/*.test.mjs",
+    "prepack": "node scripts/build.mjs",
+    "preview": "node scripts/preview.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-layout"
+      ],
+      "platform": "web"
+    }
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "poster",
+    "grid",
+    "collage",
+    "image",
+    "canvas",
+    "export"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dingchenhui0618-arch/dsh-poster-grid.git"
+  },
+  "homepage": "https://github.com/dingchenhui0618-arch/dsh-poster-grid#readme",
+  "bugs": {
+    "url": "https://github.com/dingchenhui0618-arch/dsh-poster-grid/issues"
+  },
+  "license": "MIT"
+}
